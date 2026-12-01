@@ -785,12 +785,29 @@ const LAST_PHONE_KEY = 'melah_last_phone';
 const PENDING_KEY = 'melah_pending_payments';
 
 /* ---------- subscription state ---------- */
+function toDate(v){
+  if (!v) return null;
+  if (v instanceof Date) return isNaN(v) ? null : v;
+  if (typeof v === 'object'){
+    if (typeof v.seconds === 'number')  return new Date(v.seconds * 1000);
+    if (typeof v.toDate === 'function') return v.toDate();
+  }
+  let s = String(v).trim();
+  if (/^\d{4}-\d{2}-\d{2}$/.test(s)){
+    const [y,m,d] = s.split('-').map(Number);
+    return new Date(y, m-1, d, 23, 59, 59, 999);
+  }
+  const dm = s.match(/^(\d{1,2})[\/\-](\d{1,2})[\/\-](\d{4})$/);
+  if (dm) return new Date(+dm[3], +dm[2]-1, +dm[1], 23, 59, 59, 999);
+  s = s.replace(' ', 'T');
+  const d = new Date(s);
+  return isNaN(d) ? null : d;
+}
+
 function getSubState(){
-  const s = db.settings || {};
-  const now = Date.now();
-  const expiry = s.subscriptionExpiry ? new Date(s.subscriptionExpiry) : null;
-  if (!expiry || isNaN(expiry)) return { status:'none', expiry:null, daysLeft:0 };
-  const msLeft = expiry.getTime() - now;
+  const expiry = toDate((db.settings || {}).subscriptionExpiry);
+  if (!expiry) return { status:'none', expiry:null, daysLeft:0 };
+  const msLeft = expiry.getTime() - Date.now();
   const daysLeft = Math.max(0, Math.ceil(msLeft / 86400000));
   return { status: msLeft > 0 ? 'active' : 'expired', expiry, daysLeft };
 }
@@ -834,9 +851,12 @@ function updateSubscriptionGate(){
   const st = getSubState();
   const paywall = $('#paywall');
   if (!paywall) return;
-  if (st.status === 'active'){ paywall.classList.add('hidden'); return; }
-  if (st.status === 'none') return;
-  showPaywall(st);
+  
+  if (st.status === 'expired') { 
+    showPaywall(st); 
+    return; 
+  }
+  paywall.classList.add('hidden'); 
 }
 
 function showPaywall(st){
@@ -940,13 +960,19 @@ async function startMpesaPayment({ phoneInputId, statusId, button, onSuccess }){
       '📱 <b>Check your phone</b> — enter your M-Pesa PIN to authorize KES 1,500.<br>' +
       '<small>Activation happens automatically once the payment is confirmed.</small>';
 
-    // Poll Firestore directly — backend writes settings/main.subscriptionExpiry on success
+    // Poll Firestore directly — checks both settings and subscription collections
     const start = Date.now();
     const poll = setInterval(async () => {
       try {
-        const snap = await getDoc(doc(fdb, 'settings', 'main'));
-        if (snap.exists()){
-          db.settings = { ...defaultSettings(), ...snap.data() };
+        const snapSettings = await getDoc(doc(fdb, 'settings', 'main'));
+        const snapSub = await getDoc(doc(fdb, 'subscription', 'main'));
+        
+        let mergedData = {};
+        if (snapSettings.exists()) mergedData = { ...mergedData, ...snapSettings.data() };
+        if (snapSub.exists()) mergedData = { ...mergedData, ...snapSub.data() };
+        
+        if (Object.keys(mergedData).length > 0){
+          db.settings = { ...defaultSettings(), ...mergedData };
           const st = getSubState();
           if (st.status === 'active'){
             clearInterval(poll);
@@ -1012,7 +1038,7 @@ function renderSubPanel(){
       <thead><tr><th>Date</th><th>Phone</th><th>Receipt</th><th class="num">Amount</th></tr></thead>
       <tbody>${ payments.length ? payments.map(p=>`
         <tr>
-          <td>${new Date(p.at).toLocaleDateString('en-GB')}</td>
+          <td>${toDate(p.at) ? toDate(p.at).toLocaleDateString('en-GB') : '—'}</td>
           <td>${esc(p.phone||'—')}</td>
           <td>${esc(p.receipt||'—')}</td>
           <td class="num">${numFmt(p.amount)}</td>
@@ -1164,6 +1190,7 @@ function scheduleRender(){
 function setupListeners(){
   teardownListeners();
 
+  // Listener 1: Settings
   unsubscribers.push(onSnapshot(doc(fdb, 'settings', 'main'), snap => {
     if (snap.exists()){
       db.settings = { ...defaultSettings(), ...snap.data() };
@@ -1173,6 +1200,16 @@ function setupListeners(){
     }
     scheduleRender();
   }, err => console.error('settings listener', err)));
+
+  // Listener 2: Subscription (The fix for your backend)
+  unsubscribers.push(onSnapshot(doc(fdb, 'subscription', 'main'), snap => {
+    if (snap.exists()){
+      db.settings = { ...db.settings, ...snap.data() };
+      updateSubscriptionGate();
+      if (currentView === 'settings') renderSubPanel();
+    }
+    scheduleRender();
+  }, err => console.error('subscription listener', err)));
 
   ['jobs','money','debts'].forEach(coll => {
     unsubscribers.push(onSnapshot(collection(fdb, coll), snap => {
